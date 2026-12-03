@@ -1488,8 +1488,8 @@ def team_summary_report(home, projects_dir, codex_dir, since, now, spans, prog):
     if os.path.isdir(codex_dir):
         csess = codex_away_sessions(codex_dir, since, now, prog)
         for s in csess.values():
-            codex["requests"] += len(s["reqs"])
-            codex["fresh_tokens"] += sum(tok for _, tok, _ in s["reqs"])
+            codex["requests"] += len(s["requests"])
+            codex["fresh_tokens"] += sum(tok for _, tok, _ in s["requests"])
             codex["limit_hits"] += len(s["limits"])
 
     # Antigravity + Gemini CLI

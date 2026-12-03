@@ -120,6 +120,30 @@ class TeamSummaryTests(unittest.TestCase):
                     }
                 }) + "\n")
 
+            # 5. Codex minimal rollout under ~/.codex/sessions/
+            cx_dir = os.path.join(home, ".codex", "sessions", "2026", "12", "03")
+            os.makedirs(cx_dir, exist_ok=True)
+            with open(os.path.join(cx_dir, "rollout-test.jsonl"), "w") as fh:
+                fh.write(json.dumps({
+                    "type": "session_meta",
+                    "payload": {"id": "019a0000-0000-7000-8000-000000000001"}
+                }) + "\n")
+                fh.write(json.dumps({
+                    "type": "event_msg", "timestamp": "2026-12-03T11:10:00Z",
+                    "payload": {"type": "user_message", "message": "SECRET_PROMPT_LEAK_CHECK"}
+                }) + "\n")
+                fh.write(json.dumps({
+                    "type": "event_msg", "timestamp": "2026-12-03T11:11:00Z",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"total_tokens": 1500},
+                            "last_token_usage": {"input_tokens": 1200, "output_tokens": 300}
+                        },
+                        "rate_limits": {"primary": {"used_percent": 100, "resets_at": 1796306400}}
+                    }
+                }) + "\n")
+
             # Test --json output + privacy guarantees
             r_json = _run("--team-summary", "--home", home, "--no-pmset", "--days", "7",
                           "--now", now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), "--json", "-q")
@@ -132,6 +156,10 @@ class TeamSummaryTests(unittest.TestCase):
             self.assertEqual(t["claude_code"]["requests"], 1)
             self.assertEqual(t["claude_code"]["fresh_tokens"], 920)
             self.assertEqual(t["claude_code"]["cache_read_tokens"], 2000)
+
+            self.assertEqual(t["codex"]["requests"], 1)
+            self.assertEqual(t["codex"]["fresh_tokens"], 1500)
+            self.assertEqual(t["codex"]["limit_hits"], 1)
 
             self.assertEqual(t["antigravity"]["generations"], 1)
             self.assertEqual(t["antigravity"]["fresh_tokens"], 1750)
@@ -147,6 +175,7 @@ class TeamSummaryTests(unittest.TestCase):
             r_txt = _run("--team-summary", "--home", home, "--no-pmset", "--days", "7",
                          "--now", now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), "-q")
             self.assertEqual(r_txt.returncode, 0, r_txt.stderr)
+            self.assertIn("codex:       requests=1, fresh_tokens=1,500, limit_hits=1", r_txt.stdout)
             self.assertIn("antigravity: generations=1, fresh_tokens=1,750, quota_429_hits=2, active_cooldown_sec=3600", r_txt.stdout)
             self.assertIn("gemini_cli:  requests=2, fresh_tokens=1,430, cache_read=400", r_txt.stdout)
             self.assertIn("privacy: no_prompts, no_paths, no_network", r_txt.stdout)
