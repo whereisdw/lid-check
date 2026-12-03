@@ -146,7 +146,8 @@ def make_home(home):
 
 
 def run(home, *args):
-    env = dict(os.environ, HOME=home, TZ="UTC")
+    # PYTHONDONTWRITEBYTECODE: 시스템 python3(CLT 3.9)는 표준 모듈 바이트코드를 HOME/Library/Caches/com.apple.python 에 쓴다 — 스크립트가 쓴 것이 아니다
+    env = dict(os.environ, HOME=home, TZ="UTC", PYTHONDONTWRITEBYTECODE="1")
     return subprocess.run([sys.executable, SCRIPT, "--away", "--now", NOW, "-q", *args],
                           capture_output=True, text=True, env=env, timeout=60)
 

@@ -13,6 +13,7 @@ Prints: times and numbers only. Never prints conversation text or paths. Project
   python3 lid_check.py --json
   python3 lid_check.py --usage       # token counts per session / subagent
   python3 lid_check.py --away        # what ran while you were away (last 24 h, Claude Code + Codex)
+  python3 lid_check.py --team-summary # privacy-safe 7-day fleet audit across Claude, Codex, Antigravity, Gemini
 """
 import argparse
 import bisect
@@ -21,6 +22,7 @@ import itertools
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -1139,6 +1141,422 @@ def main_usage(a, prog, ev, log_first, since, now):
     return 0
 
 
+# ---------- --team-summary: read-only, zero-path/prompt aggregate across AI tools ----------
+GLOG_TS_RE = re.compile(r"^[IWEF](\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})")
+RESET_IN_RE = re.compile(r"Resets in ([0-9]+[hHmMsS](?:[0-9]+[hHmMsS])*)")
+DUR_PART_RE = re.compile(r"(\d+)([hHmMsS])")
+
+
+def _parse_glog_ts(line, now):
+    m = GLOG_TS_RE.match(line)
+    if not m:
+        return None
+    mm, dd, hh, mi, ss = (int(x) for x in m.groups())
+    local_now = now.astimezone()
+    tz = local_now.tzinfo
+    for yr in (local_now.year, local_now.year - 1):
+        try:
+            dt = datetime(yr, mm, dd, hh, mi, ss, tzinfo=tz).astimezone(UTC)
+        except ValueError:
+            return None
+        if dt - now <= timedelta(days=7):
+            return dt
+    return None
+
+
+def _parse_reset_seconds(line):
+    m = RESET_IN_RE.search(line)
+    if not m:
+        return None
+    total = 0
+    for val, unit in DUR_PART_RE.findall(m.group(1)):
+        u = unit.lower()
+        n = int(val)
+        total += n * (3600 if u == "h" else 60 if u == "m" else 1)
+    return total if total > 0 else None
+
+
+def _tail_text(path, max_bytes=262_144):
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            sz = fh.tell()
+            fh.seek(max(0, sz - max_bytes))
+            return fh.read().decode("utf-8", "ignore")
+    except OSError:
+        return ""
+
+
+def _pb_fields(data):
+    """Minimal protobuf wire reader (stdlib only). Returns [(field_number, kind, value)] or None."""
+    out, i, n = [], 0, len(data)
+    def varint():
+        nonlocal i
+        r = shift = 0
+        while i < n and shift < 64:
+            b = data[i]; i += 1
+            r |= (b & 0x7F) << shift
+            if b < 0x80:
+                return r
+            shift += 7
+        return None
+    while i < n:
+        key = varint()
+        if key is None or (key >> 3) == 0:
+            return None
+        num, wire = key >> 3, key & 7
+        if wire == 0:
+            v = varint()
+            if v is None:
+                return None
+            out.append((num, 0, v))
+        elif wire == 1:
+            if i + 8 > n:
+                return None
+            i += 8
+        elif wire == 5:
+            if i + 4 > n:
+                return None
+            i += 4
+        elif wire == 2:
+            ln = varint()
+            if ln is None or i + ln > n:
+                return None
+            out.append((num, 2, data[i:i + ln]))
+            i += ln
+        else:
+            return None
+    return out
+
+
+def _pb_step_time(metadata):
+    fields = _pb_fields(metadata)
+    if not fields:
+        return None
+    ts_blob = next((v for num, w, v in fields if num == 1 and w == 2), None)
+    if not ts_blob:
+        return None
+    tf = _pb_fields(ts_blob)
+    if not tf:
+        return None
+    sec = next((v for num, w, v in tf if num == 1 and w == 0), None)
+    nanos = next((v for num, w, v in tf if num == 2 and w == 0), 0)
+    if sec is None or sec <= 946_684_800:
+        return None
+    return datetime.fromtimestamp(sec + nanos / 1e9, UTC)
+
+
+def _pb_generation(data):
+    top = _pb_fields(data)
+    if not top:
+        return None
+    meta_blob = next((v for num, w, v in top if num == 1 and w == 2), None)
+    if not meta_blob:
+        return None
+    meta = _pb_fields(meta_blob)
+    if not meta:
+        return None
+    usage_blob = next((v for num, w, v in meta if num == 4 and w == 2), None)
+    if not usage_blob:
+        return None
+    u = _pb_fields(usage_blob)
+    if not u:
+        return None
+    vals = {num: v for num, w, v in u if w == 0}
+    inp = min(1_000_000_000, max(0, vals.get(2, 0)))
+    out = min(1_000_000_000, max(0, vals.get(3, 0)))
+    cw = min(1_000_000_000, max(0, vals.get(4, 0)))
+    cr = min(1_000_000_000, max(0, vals.get(5, 0)))
+    if inp + out + cw + cr == 0:
+        return None
+    last_step = None
+    for num, w, v in meta:
+        if num == 20 and w == 2:
+            pair = _pb_fields(v)
+            if not pair:
+                continue
+            k = next((pv for pn, pw, pv in pair if pn == 1 and pw == 2), b"")
+            val = next((pv for pn, pw, pv in pair if pn == 2 and pw == 2), b"")
+            if k == b"last_step_index":
+                try:
+                    last_step = int(val.decode("ascii"))
+                except (UnicodeDecodeError, ValueError):
+                    pass
+    return {"fresh": inp + out + cw, "cache_read": cr, "last_step": last_step}
+
+
+def antigravity_quota_hits(home, since, now):
+    """Scan ~/.gemini/antigravity*/log/cli-*.log for 429 quota hits in [since, now]. Returns summary dict."""
+    hits = 0
+    latest_active = None
+    cutoff = since.timestamp() - 86400
+    for sub in ("antigravity", "antigravity-cli"):
+        log_dir = os.path.join(home, ".gemini", sub, "log")
+        if not os.path.isdir(log_dir):
+            continue
+        for name in sorted(os.listdir(log_dir)):
+            if not (name.startswith("cli-") and name.endswith(".log")):
+                continue
+            path = os.path.join(log_dir, name)
+            try:
+                if os.stat(path).st_mtime < cutoff:
+                    continue
+            except OSError:
+                continue
+            for line in _tail_text(path).splitlines():
+                if not (("ResourceExhausted" in line or "Individual quota reached" in line
+                         or "Model quota limit exceeded" in line) and "Resets in" in line):
+                    continue
+                obs = _parse_glog_ts(line, now)
+                dur = _parse_reset_seconds(line)
+                if obs is None or dur is None:
+                    continue
+                if since <= obs <= now:
+                    hits += 1
+                resets_at = obs + timedelta(seconds=dur)
+                if resets_at > now and obs >= now - timedelta(hours=24):
+                    if latest_active is None or resets_at > latest_active[0]:
+                        latest_active = (resets_at, obs)
+    return {
+        "quota_429_hits": hits,
+        "active_cooldown_resets_at": latest_active[0].astimezone().isoformat(timespec="seconds") if latest_active else None,
+        "active_cooldown_seconds": int((latest_active[0] - now).total_seconds()) if latest_active else 0,
+    }
+
+
+def antigravity_tokens(home, since, now):
+    """Read-only SQLite count of Antigravity generations & tokens under ~/.gemini/antigravity*/conversations/*.db."""
+    generations = 0
+    fresh = 0
+    cache_read = 0
+    cutoff = since.timestamp()
+    for sub in ("antigravity", "antigravity-cli"):
+        conv_dir = os.path.join(home, ".gemini", sub, "conversations")
+        if not os.path.isdir(conv_dir):
+            continue
+        for name in sorted(os.listdir(conv_dir)):
+            if not name.endswith(".db"):
+                continue
+            path = os.path.join(conv_dir, name)
+            try:
+                mtime = os.stat(path).st_mtime
+            except OSError:
+                continue
+            if mtime < cutoff:
+                continue
+            fallback_t = datetime.fromtimestamp(mtime, UTC)
+            uri = "file:" + path.replace("#", "%23").replace("?", "%3F") + "?mode=ro"
+            if not os.path.exists(path + "-wal"):
+                uri += "&immutable=1"
+            try:
+                conn = sqlite3.connect(uri, uri=True, timeout=0.2)
+            except sqlite3.Error:
+                continue
+            try:
+                rows = []
+                wanted_steps = set()
+                for _, blob in conn.execute("SELECT idx, data FROM gen_metadata ORDER BY idx"):
+                    if not isinstance(blob, (bytes, bytearray)):
+                        continue
+                    g = _pb_generation(bytes(blob))
+                    if g:
+                        rows.append(g)
+                        if g["last_step"] is not None:
+                            wanted_steps.add(g["last_step"])
+                times = {}
+                if wanted_steps:
+                    step_list = sorted(wanted_steps)[:5000]
+                    qmarks = ",".join("?" for _ in step_list)
+                    for idx, meta_blob in conn.execute(f"SELECT idx, metadata FROM steps WHERE idx IN ({qmarks})", step_list):
+                        if isinstance(meta_blob, (bytes, bytearray)):
+                            st = _pb_step_time(bytes(meta_blob))
+                            if st:
+                                times[idx] = st
+                for g in rows:
+                    t = times.get(g["last_step"], fallback_t)
+                    if since <= t <= now:
+                        generations += 1
+                        fresh += g["fresh"]
+                        cache_read += g["cache_read"]
+            except sqlite3.Error:
+                continue
+            finally:
+                conn.close()
+    return {"generations": generations, "fresh_tokens": fresh, "cache_read_tokens": cache_read}
+
+
+def gemini_cli_tokens(home, since, now):
+    """Read-only token counter for Gemini CLI JSONL/JSON logs under ~/.gemini/tmp/*/chats/."""
+    gem_tmp = os.path.join(home, ".gemini", "tmp")
+    if not os.path.isdir(gem_tmp):
+        return {"requests": 0, "fresh_tokens": 0, "cache_read_tokens": 0}
+    cutoff = since.timestamp()
+    seen = set()
+    requests = fresh = cache_read = 0
+    files = sorted(glob.glob(os.path.join(gem_tmp, "*", "chats", "*.jsonl"))
+                   + glob.glob(os.path.join(gem_tmp, "*", "chats", "*.json")))
+    for path in files:
+        try:
+            mtime = os.stat(path).st_mtime
+        except OSError:
+            continue
+        if mtime < cutoff:
+            continue
+        fallback_t = datetime.fromtimestamp(mtime, UTC)
+        def record_msg(m, scope):
+            nonlocal requests, fresh, cache_read
+            if not isinstance(m, dict) or m.get("type") != "gemini":
+                return
+            mid = m.get("id")
+            tk = m.get("tokens")
+            if not isinstance(mid, str) or not isinstance(tk, dict):
+                return
+            k = (scope, mid)
+            if k in seen:
+                return
+            prompt = tk.get("input") or 0
+            cached = tk.get("cached") or 0
+            out = tk.get("output") or 0
+            thoughts = tk.get("thoughts") or 0
+            if not all(isinstance(v, (int, float)) for v in (prompt, cached, out, thoughts)):
+                return
+            tok_fresh = max(0, int(prompt) - int(cached)) + int(out) + int(thoughts)
+            if tok_fresh + int(cached) <= 0:
+                return
+            t = fallback_t
+            ts = m.get("timestamp")
+            if isinstance(ts, str):
+                try:
+                    t = iso(ts)
+                except ValueError:
+                    pass
+            if since <= t <= now:
+                seen.add(k)
+                requests += 1
+                fresh += tok_fresh
+                cache_read += max(0, int(cached))
+        if path.endswith(".json"):
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                    d = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if isinstance(d, dict):
+                for m in d.get("messages") or []:
+                    record_msg(m, path)
+        else:
+            try:
+                with open(path, "rb") as fh:
+                    for line in fh:
+                        if b'"tokens"' not in line:
+                            continue
+                        try:
+                            d = json.loads(line.decode("utf-8", "ignore"))
+                        except ValueError:
+                            continue
+                        if not isinstance(d, dict):
+                            continue
+                        s = d.get("$set")
+                        if isinstance(s, dict) and isinstance(s.get("messages"), list):
+                            for m in s["messages"]:
+                                record_msg(m, path)
+                        elif isinstance(d.get("messages"), list):
+                            for m in d["messages"]:
+                                record_msg(m, path)
+                        else:
+                            record_msg(d, path)
+            except OSError:
+                continue
+    return {"requests": requests, "fresh_tokens": fresh, "cache_read_tokens": cache_read}
+
+
+def team_summary_report(home, projects_dir, codex_dir, since, now, spans, prog):
+    """Aggregate read-only counts across Claude Code, Codex, Antigravity and Gemini CLI.
+    Guarantees zero file paths, zero project names, and zero prompt/message text."""
+    # Claude Code
+    claude = {"requests": 0, "fresh_tokens": 0, "cache_read_tokens": 0, "in_sleep": None if spans is None else 0}
+    if os.path.isdir(projects_dir):
+        creqs = usage_requests(projects_dir, since, now, prog)
+        claude["requests"] = len(creqs)
+        claude["fresh_tokens"] = sum(r["input"] + r["output"] + r["cache_write"] for r in creqs)
+        claude["cache_read_tokens"] = sum(r["cache_read"] for r in creqs)
+        if spans is not None:
+            claude["in_sleep"] = sum(1 for r in creqs if any(a <= r["t"] < b for a, b in spans))
+
+    # Codex
+    codex = {"requests": 0, "fresh_tokens": 0, "limit_hits": 0}
+    if os.path.isdir(codex_dir):
+        csess = codex_away_sessions(codex_dir, since, now, prog)
+        for s in csess.values():
+            codex["requests"] += len(s["reqs"])
+            codex["fresh_tokens"] += sum(tok for _, tok, _ in s["reqs"])
+            codex["limit_hits"] += len(s["limits"])
+
+    # Antigravity + Gemini CLI
+    ag_tok = antigravity_tokens(home, since, now)
+    ag_q = antigravity_quota_hits(home, since, now)
+    antigravity = {**ag_tok, **ag_q}
+    gemini = gemini_cli_tokens(home, since, now)
+
+    return {
+        "privacy": {"no_prompts": True, "no_paths": True, "no_network": True},
+        "days": round((now - since).total_seconds() / 86400, 2),
+        "tools": {
+            "claude_code": claude,
+            "codex": codex,
+            "antigravity": antigravity,
+            "gemini_cli": gemini,
+        },
+    }
+
+
+def main_team_summary(a, prog, ev, log_first, since, now):
+    home = os.path.abspath(os.path.expanduser(a.home))
+    default_projects = os.path.abspath(os.path.join(os.path.expanduser("~"), ".claude", "projects"))
+    default_codex = os.path.abspath(os.path.join(os.path.expanduser("~"), ".codex", "sessions"))
+    projects_dir = a.projects_dir if os.path.abspath(os.path.expanduser(a.projects_dir)) != default_projects else os.path.join(home, ".claude", "projects")
+    codex_dir = a.codex_dir if os.path.abspath(os.path.expanduser(a.codex_dir)) != default_codex else os.path.join(home, ".codex", "sessions")
+
+    spans = None
+    sleep_meta = {"periods": None, "lid_closed": None, "darkwake": None, "note": None}
+    if a.no_pmset:
+        sleep_meta["note"] = "--no-pmset was given"
+    elif log_first is None:
+        sleep_meta["note"] = "no pmset log was readable"
+    else:
+        ps = [p for p in sleep_periods(ev, now) if p["end"] > since and (p["end"] - p["start"]) >= timedelta(minutes=a.min_minutes)]
+        spans = [(p["start"], p["end"]) for p in ps]
+        sleep_meta = {
+            "periods": len(ps),
+            "lid_closed": sum(1 for p in ps if p["lid_closed"]),
+            "darkwake": sum(p["darkwake"] for p in ps),
+            "note": None,
+        }
+
+    rep = team_summary_report(home, projects_dir, codex_dir, since, now, spans, prog)
+    rep["sleep"] = sleep_meta
+    if a.json:
+        print(json.dumps(rep, indent=1))
+        return 0
+
+    t = rep["tools"]
+    cc, cx, ag, gm = t["claude_code"], t["codex"], t["antigravity"], t["gemini_cli"]
+    print(f"lid-check --team-summary (last {a.days:g} days, redacted, read-only)")
+    if sleep_meta["periods"] is not None:
+        print(f"sleep_periods: {sleep_meta['periods']} (lid_closed: {sleep_meta['lid_closed']}, darkwake: {sleep_meta['darkwake']})")
+    else:
+        print(f"sleep_periods: skipped ({sleep_meta['note']})")
+    print("tools:")
+    in_sleep = f", in_sleep={cc['in_sleep']:,}" if cc["in_sleep"] is not None else ""
+    print(f"  claude_code: requests={cc['requests']:,}, fresh_tokens={cc['fresh_tokens']:,}, cache_read={cc['cache_read_tokens']:,}{in_sleep}")
+    print(f"  codex:       requests={cx['requests']:,}, fresh_tokens={cx['fresh_tokens']:,}, limit_hits={cx['limit_hits']:,}")
+    cool = f", active_cooldown_sec={ag['active_cooldown_seconds']}" if ag["active_cooldown_seconds"] > 0 else ""
+    print(f"  antigravity: generations={ag['generations']:,}, fresh_tokens={ag['fresh_tokens']:,}, quota_429_hits={ag['quota_429_hits']:,}{cool}")
+    print(f"  gemini_cli:  requests={gm['requests']:,}, fresh_tokens={gm['fresh_tokens']:,}, cache_read={gm['cache_read_tokens']:,}")
+    print("privacy: no_prompts, no_paths, no_network")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="List the times your Mac was asleep (from `pmset -g log`) and count the Claude Code requests "
@@ -1147,7 +1565,8 @@ def main(argv=None):
                "  python3 lid_check.py --days 14 --lid-only only sleeps that began with a lid close\n"
                "  python3 lid_check.py --json                same numbers as JSON\n"
                "  python3 lid_check.py --usage --days 3     tokens per session and subagent, last 3 days\n"
-               "  python3 lid_check.py --away               sessions that ran while you typed nothing, last 24 h",
+               "  python3 lid_check.py --away               sessions that ran while you typed nothing, last 24 h\n"
+               "  python3 lid_check.py --team-summary       privacy-safe summary across Claude, Codex, Antigravity, Gemini",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--days", type=float, default=7, help="how many days back to look (default 7)")
     ap.add_argument("--min-minutes", type=float, default=5, help="ignore sleep periods shorter than this (default 5)")
@@ -1172,6 +1591,12 @@ def main(argv=None):
                    help="--away: minutes with no typed prompt that count as away (default 60)")
     w.add_argument("--codex-dir", default=os.path.join(os.path.expanduser("~"), ".codex", "sessions"),
                    help="Codex session folder (default ~/.codex/sessions)")
+    t = ap.add_argument_group("team summary (--team-summary)")
+    t.add_argument("--team-summary", action="store_true",
+                   help="privacy-safe 7-day summary across Claude Code, Codex, Antigravity and Gemini CLI "
+                        "(zero paths, zero prompts)")
+    t.add_argument("--home", default=os.path.expanduser("~"),
+                   help="--team-summary: home folder root for ~/.claude, ~/.codex, ~/.gemini (default ~)")
     ap.add_argument("--now", help=argparse.SUPPRESS)     # tests: fixed 'now' (ISO time)
     a = ap.parse_args(argv)
     if not a.days > 0:
@@ -1191,7 +1616,7 @@ def main(argv=None):
     if a.away:
         return main_away(a, prog, now)
 
-    if a.usage and a.no_pmset:
+    if (a.usage or a.team_summary) and a.no_pmset:
         text = ""
     elif a.pmset_log:
         try:
@@ -1205,6 +1630,8 @@ def main(argv=None):
         text = run(["pmset", "-g", "log"])
         prog.done("Read the pmset log")
     ev, log_first = parse_power_events(text)
+    if a.team_summary:
+        return main_team_summary(a, prog, ev, log_first, since, now)
     if a.usage:
         return main_usage(a, prog, ev, log_first, since, now)
     if log_first is None:

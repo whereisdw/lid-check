@@ -64,7 +64,8 @@ class T(unittest.TestCase):
             with open(os.path.join(proj, "secret-session-name.jsonl"), "w") as fh:
                 fh.write("\n".join(lines) + "\n")
             pm = os.path.join(d, "pm.txt")
-            open(pm, "w").write(PM)
+            with open(pm, "w") as fh:
+                fh.write(PM)
             import io, contextlib
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -91,7 +92,8 @@ class T(unittest.TestCase):
     def test_no_periods_message(self):
         with tempfile.TemporaryDirectory() as d:
             pm = os.path.join(d, "pm.txt")
-            open(pm, "w").write("PM ASL data store: x\n2026-11-10 22:00:00 +0900 Notification   Display is turned on\n")
+            with open(pm, "w") as fh:
+                fh.write("PM ASL data store: x\n2026-11-10 22:00:00 +0900 Notification   Display is turned on\n")
             import io, contextlib
             out = io.StringIO()
             with contextlib.redirect_stdout(out):

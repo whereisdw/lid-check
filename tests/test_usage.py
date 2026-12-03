@@ -199,17 +199,18 @@ class Usage(unittest.TestCase):
             for f in fs:
                 if not f.endswith(".jsonl"):
                     continue
-                for ln in open(os.path.join(root, f)):
-                    try:
-                        d = json.loads(ln)
-                    except ValueError:
-                        continue
-                    if d.get("type") != "assistant" or d.get("isApiErrorMessage") \
-                            or d["message"].get("model") == "<synthetic>":
-                        continue
-                    t = L.iso(d["timestamp"])
-                    if since <= t <= until:
-                        want.append((t, d["message"]["usage"].get("output_tokens", 0)))
+                with open(os.path.join(root, f)) as fh:
+                    for ln in fh:
+                        try:
+                            d = json.loads(ln)
+                        except ValueError:
+                            continue
+                        if d.get("type") != "assistant" or d.get("isApiErrorMessage") \
+                                or d["message"].get("model") == "<synthetic>":
+                            continue
+                        t = L.iso(d["timestamp"])
+                        if since <= t <= until:
+                            want.append((t, d["message"]["usage"].get("output_tokens", 0)))
         self.assertEqual(got, sorted(want))
         self.assertEqual(len(got), 5)    # r2, s1, w1, sc1, s2 (23:30:00.5); s3 at 23:31 is out
 
